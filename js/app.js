@@ -17,7 +17,7 @@ const PHOTO_KINDS = ['정면', '뒷면', '진열대', '색상 구분', '헷갈�
 let products = [];          // 지워지지 않은 상품
 const photos = new Map();   // productId → [사진]
 let S = { rate: DEFAULT_RATE, lists: [], cur: 'japan', stores: [], tab: 'list', view: 'grid' };
-let ui = { q: '', cat: '전체', buy: 'all', prio: '전체', shop: '전체', sort: 'prio', store: null, withUnknown: { JPY: true, KRW: false } };
+let ui = { q: '', cat: '전체', buy: 'all', prio: '전체', shop: '전체', sort: 'prio', store: null, withUnknown: { JPY: true, KRW: false }, out: false };
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -71,6 +71,8 @@ async function fixCats() {
 
 // 처음 열 때 data/products.json을 넣는다. 나중에 json에 새 id가 생기면 그것만 더한다.
 async function seed() {
+  // 왜 추천하는지·어디서 사는 게 이득인지. 시트에 칸이 없어 저장하지 않고 열 때마다 읽는다(못 읽으면 그 칸만 안 보인다)
+  try { S.why = await (await fetch('data/why.json', { cache: 'no-cache' })).json(); } catch (e) { S.why = null; }
   let data;
   try { data = await (await fetch('data/products.json', { cache: 'no-cache' })).json(); } catch (e) { return; }
   const known = new Set(await db.meta('seededIds', []));
@@ -144,6 +146,79 @@ function storesNow() {
   inCur().forEach((p) => shopsOf(p).forEach((k) => (n[k] = (n[k] || 0) + 1)));
   return Object.keys(n).sort((a, b) => n[b] - n[a] || a.localeCompare(b, 'ko'));
 }
+/* ---------- 왜 추천하는지 · 어디서 사는 게 이득인지 (2026-12-22) ---------- */
+const whyOf = (p) => S.why?.상품?.[p.id] || null;
+const PLACE = { 면세: ['🛫', '면세점'], 일본: ['🗾', '일본'], 해외: ['✈️', '해외'], 국내: ['🏠', '국내'] };
+const CUR_SIGN = { KRW: '₩', JPY: '¥', USD: '$', EUR: '€', GBP: '£' };
+const rateOf = (c) => (!c || c === 'KRW' ? 1 : c === 'JPY' ? S.rate : S.why?.환율?.[c] || null);
+const cash = (n, c) => (CUR_SIGN[c || 'KRW'] || c + ' ') + (!c || c === 'KRW' || c === 'JPY' ? Math.round(n) : n).toLocaleString('ko-KR');
+
+// 어디서 사는 게 이득인지 하나로 정한다 → { 곳, pct(국내보다 몇 % 싼지, 모르면 null), 값, 통화, krw, 이유 } / 모르면 null
+// 면세가 트래킹(면세비교)이 why.json보다 새 날짜면 그쪽을 쓴다. 엔화는 지금 앱 환율로 다시 계산한다
+const cmpNewer = (p) => { const c = S.cmp?.[p.id]; return !!c && c.이득 != null && !!c.면세가 && (!whyOf(p) || (c.날짜 || '') > (S.why?.날짜 || '')); };
+function buyAt(p) {
+  const w = whyOf(p), c = S.cmp?.[p.id];
+  if (cmpNewer(p)) {
+    return { 곳: c.이득 >= 5 ? '면세' : c.이득 <= -5 ? '국내' : '비슷', pct: c.이득 >= 5 ? c.이득 : null, 값: c.면세가, 통화: 'KRW', krw: c.면세가, 이유: '' };
+  }
+  if (!w || !w.살곳 || w.살곳 === '모름') return null;
+  const [i, j] = w.견줌 || [], out = w.값?.[i], home = w.값?.[j], r = out && rateOf(out.통화);
+  const krwOut = r ? out.값 * r : null;
+  let 곳 = w.살곳, pct = null;
+  if (krwOut && home && isOut({ 곳 })) { // 효니가 환율을 바꾸면 이득이 사라질 수도 있다
+    pct = Math.round((1 - krwOut / home.값) * 100);
+    if (pct < 5) { 곳 = pct <= -5 ? '국내' : '비슷'; pct = null; }
+  }
+  return { 곳, pct, 값: out?.값 ?? null, 통화: out?.통화 || 'KRW', krw: krwOut, 이유: w.이유 || '' };
+}
+const isOut = (b) => !!b && ['면세', '일본', '해외'].includes(b.곳);
+const outText = (b) => `${PLACE[b.곳][0]} ${b.pct ? `${b.곳} −${b.pct}%` : `${PLACE[b.곳][1]}에서 사기`}`;
+
+// 카드 딱지. 국내·비슷은 «나가서 사는 목록»(엔화·면세점)에서만 알린다: 위시리스트에서는 당연한 말이라 어수선하다
+function buyTag(p) {
+  const b = buyAt(p); if (!b) return '';
+  if (isOut(b)) return `<span class="buytag out">${outText(b)}</span>`;
+  if (!isJPItem(p) && !isDuty(listById(listOf(p)))) return '';
+  return b.곳 === '국내' ? '<span class="buytag home">🏠 국내가 더 싸요</span>' : '<span class="buytag home">국내와 비슷해요</span>';
+}
+
+// 지금 목록이 엔화(일본 여행)·면세점이면, 다른 목록에 있어도 거기서 사는 게 이득인 상품을 아래에 함께 보여 준다.
+// 옮기거나 복사하지 않는다(기록이 하나라 «샀어요»가 양쪽에서 같이 바뀐다). 합계·개수에는 넣지 않는다
+const isDuty = (l = curList()) => !!l && l.통화 !== 'JPY' && (l.id === 'dutyfree' || /면세/.test(l.이름 || ''));
+const hereName = () => (isDuty() ? '면세' : isJP() ? '일본' : null);
+function guests() {
+  const want = hereName(); if (!want) return [];
+  return products.filter((p) => listOf(p) !== curList().id && !isBought(p) && !isSkipped(p) && buyAt(p)?.곳 === want)
+    .sort((a, b) => PRIOS.indexOf(prioOf(a)) - PRIOS.indexOf(prioOf(b)) || (buyAt(b).pct || 0) - (buyAt(a).pct || 0));
+}
+const guestHead = (n) => `<div class="guest-head"><h2>${hereName() === '면세' ? '🛫 면세로 사면 좋은 것' : '🗾 일본에서 사면 좋은 것'} <span class="chip-n">${n}</span></h2><p>다른 목록에 담아 둔 상품이에요. 여기서 사도 원래 목록에 같이 표시되고, 위 합계에는 안 들어가요.</p></div>`;
+// 다른 목록에서 불려 온 상품이면 그곳 값(상품 목록의 통화로 바꾼 것)과 산 곳
+function guestDeal(p) {
+  if (listOf(p) === curList().id) return null;
+  const b = buyAt(p); if (!isOut(b) || b.곳 !== hereName()) return null;
+  return { 곳: PLACE[b.곳][1], 값: b.krw == null ? null : Math.round(isJPItem(p) ? b.krw / S.rate : b.krw), b };
+}
+const dealPrice = (b) => (b.값 == null ? '가격 미정' : `${cash(b.값, b.통화)}${b.통화 === 'KRW' ? '' : ` <small>${won(b.krw)}</small>`}`);
+
+// 상세: 어디서 사는 게 이득? 값은 싼 순
+function buyBox(p) {
+  // 트래킹 값이 더 새것이면 그 요약만, 아니면 why.json 값만 보인다(날짜 다른 숫자를 섞지 않는다)
+  const newer = cmpNewer(p), w = newer ? null : whyOf(p), b = buyAt(p), cc = S.cmp?.[p.id], c = cc && (newer || !w?.값?.length || (cc.날짜 || '') > (S.why?.날짜 || '')) ? cc : null;
+  if (!b && !w?.값?.length && !w?.이유 && !c) return '';
+  const [i] = w?.견줌 || [], sizes = new Set((w?.값 || []).map((v) => v.용량 || '').filter((v) => v && v !== '1개' && !/미상|확인/.test(v)));
+  const rows = (w?.값 || []).map((v, k) => ({ ...v, k, krw: rateOf(v.통화) ? v.값 * rateOf(v.통화) : null })).sort((x, y) => (x.krw ?? 1e12) - (y.krw ?? 1e12));
+  const head = !b ? '아직 값을 못 견줬어요' : isOut(b) ? `${PLACE[b.곳][0]} ${PLACE[b.곳][1]}에서 사세요${b.pct ? ` · 국내보다 ${b.pct}% 싸요` : ''}` : b.곳 === '국내' ? '🏠 국내에서 사면 돼요' : '어디서 사도 비슷해요';
+  return `<div class="sec"><h3>어디서 사는 게 이득?</h3><div class="buybox ${isOut(b) ? 'out' : ''}">
+    <div class="bb-head">${head}</div>
+    ${w?.이유 ? `<p>${esc(w.이유)}</p>` : ''}
+    ${w && b && b.곳 !== w.살곳 ? `<p class="sub">지금 환율(1엔 ${S.rate}원)로 다시 계산하니 조사한 날과 결과가 달라졌어요.</p>` : ''}
+    ${rows.length ? `<ul class="bb-rows">${rows.map((v) => { const u = safeUrl(v.주소), nm = esc(v.어디 || v.곳); return `<li class="${isOut(b) && v.k === i ? 'best' : ''}"><span class="bb-nm"><span aria-hidden="true">${PLACE[v.곳]?.[0] || ''}</span> ${u ? `<a href="${esc(u)}" target="_blank" rel="noopener">${nm}</a>` : nm}${v.용량 ? ` <small>${esc(v.용량)}</small>` : ''}</span><span class="bb-v">${v.통화 && v.통화 !== 'KRW' ? `<small>${cash(v.값, v.통화)}</small> ` : ''}${v.krw == null ? '' : v.통화 && v.통화 !== 'KRW' ? won(v.krw) : krw(v.krw)}</span></li>`; }).join('')}</ul>` : ''}
+    ${rows.length > 1 && sizes.size > 1 ? '<div class="sub">용량이 다른 값이 섞여 있어요. 용량까지 보고 견주세요.</div>' : ''}
+    ${c?.요약 ? `<p class="bb-cmp"><b>면세가 비교</b> ${esc(c.요약)}${c.날짜 ? ` <span class="sub">(${esc(c.날짜)})</span>` : ''}</p>` : ''}
+    ${w ? `<div class="sub">${esc(S.why.날짜 || '')} 기준${[...new Set(rows.map((v) => v.통화))].filter((x) => x && x !== 'KRW' && rateOf(x)).map((x) => ` · ${CUR_SIGN[x] || x}1 = ${rateOf(x).toLocaleString('ko-KR')}원`).join('')}</div>` : ''}
+  </div></div>`;
+}
+
 const inCur = () => products.filter((p) => listOf(p) === curList().id);
 const listEmo = (l) => (l.통화 === 'JPY' ? '✈️' : '💝');
 // 가격 한 줄: 엔화 상품은 엔(원화 환산), 원화 상품은 원
@@ -152,7 +227,7 @@ const moneySub = (n, jp) => (n == null || !jp ? '' : won(n * S.rate));
 
 async function setCur(id) {
   S.cur = id; await db.setMeta('curList', id);
-  ui.cat = '전체'; ui.shop = '전체'; ui.q = '';
+  ui.cat = '전체'; ui.shop = '전체'; ui.q = ''; ui.out = false;
   window.scrollTo(0, 0); render();
 }
 
@@ -269,23 +344,28 @@ function summaryHTML() {
 // 아직 안 산(필요없어짐도 아닌) 상품을 «언제 살까»별로 센다
 const todoOf = (pr) => inCur().filter((p) => !isBought(p) && !isSkipped(p) && (!pr || prioOf(p) === pr));
 function mustLine(jp) {
-  const must = todoOf('꼭 살 것'), later = todoOf('나중에 살 것');
-  if (!must.length && !later.length) return '';
+  const must = todoOf('꼭 살 것'), later = todoOf('나중에 살 것'), out = todoOf().filter((p) => isOut(buyAt(p)));
+  if (!must.length && !later.length && !out.length) return '';
   const sum = must.reduce((s, p) => s + (estPrice(p) || 0) * (p.목표개수 || 1), 0);
-  return `<div class="must-line">${must.length ? `<button class="mchip must" data-prio-go="꼭 살 것">💗 꼭 살 것 <b>${must.length}개</b>${sum ? ` · ${money(sum, jp)}` : ''}</button>` : ''}${later.length ? `<button class="mchip later" data-prio-go="나중에 살 것">⏳ 나중에 <b>${later.length}개</b></button>` : ''}</div>`;
+  return `<div class="must-line">${must.length ? `<button class="mchip must" data-prio-go="꼭 살 것">💗 꼭 살 것 <b>${must.length}개</b>${sum ? ` · ${money(sum, jp)}` : ''}</button>` : ''}${later.length ? `<button class="mchip later" data-prio-go="나중에 살 것">⏳ 나중에 <b>${later.length}개</b></button>` : ''}${out.length ? `<button class="mchip out" data-out-go>✈️ 나가서 사면 이득 <b>${out.length}개</b></button>` : ''}</div>`;
 }
 
+// 분류·언제·이득·검색: 다른 목록에서 불려 온 상품에도 같이 쓴다
+function fits(p) {
+  if (ui.cat !== '전체' && p.대분류 !== ui.cat) return false;
+  if (ui.prio !== '전체' && prioOf(p) !== ui.prio) return false;
+  if (ui.out && !isOut(buyAt(p))) return false;
+  const q = ui.q.trim().toLowerCase(); if (!q) return true;
+  const w = whyOf(p);
+  return [p.이름_한글, p.이름_일본어, p.읽는법, p.브랜드_한글, p.브랜드_일본어, p.세부분류, p.메모, w?.왜, ...(w?.특징 || [])].join(' ').toLowerCase().includes(q);
+}
 function filtered() {
-  const q = ui.q.trim().toLowerCase();
   const list = inCur().filter((p) => {
-    if (ui.cat !== '전체' && p.대분류 !== ui.cat) return false;
     if (ui.buy === 'todo' && (isBought(p) || isSkipped(p))) return false;
     if (ui.buy === 'done' && !isBought(p)) return false;
     if (ui.buy === 'skip' && !isSkipped(p)) return false;
-    if (ui.prio !== '전체' && prioOf(p) !== ui.prio) return false;
     if (ui.shop !== '전체' && !shopsOf(p).includes(ui.shop)) return false;
-    if (!q) return true;
-    return [p.이름_한글, p.이름_일본어, p.읽는법, p.브랜드_한글, p.브랜드_일본어, p.세부분류, p.메모].join(' ').toLowerCase().includes(q);
+    return fits(p);
   });
   const pr = (p) => PRIOS.indexOf(prioOf(p));
   const cmp = { prio: (a, b) => pr(a) - pr(b), price: (a, b) => (estPrice(a) ?? 1e9) - (estPrice(b) ?? 1e9), name: (a, b) => a.이름_한글.localeCompare(b.이름_한글, 'ko') }[ui.sort];
@@ -302,6 +382,7 @@ function renderList() {
     ui.prio !== '전체' && { k: 'prio', t: PRIO_EMO[ui.prio] + ' ' + ui.prio },
     ui.buy !== 'all' && { k: 'buy', t: BUY_NM[ui.buy] },
     ui.shop !== '전체' && { k: 'shop', t: '🏪 ' + ui.shop },
+    ui.out && { k: 'out', t: '✈️ 나가서 사면 이득' },
   ].filter(Boolean);
   const pane = `<div class="fpane" id="fpane" ${ui.fopen ? '' : 'hidden'}>
       <div class="fgrp"><b>언제 살까</b><div class="chips wrap when" role="group" aria-label="언제 살까">${['전체', ...PRIOS].map((x) => { const n = x === '전체' ? 0 : todoOf(x).length; return x !== '전체' && !n && ui.prio !== x ? '' : `<button class="chip" data-prio="${x}" aria-pressed="${ui.prio === x}">${x === '전체' ? '언제든' : PRIO_EMO[x] + ' ' + x}${n ? ` <span class="chip-n">${n}</span>` : ''}</button>`; }).join('')}</div></div>
@@ -324,37 +405,47 @@ function renderList() {
     <div class="chips cats" role="group" aria-label="대분류">${cats.map((c) => `<button class="chip" data-cat="${c}" aria-pressed="${ui.cat === c}">${CAT_EMO[c] ? CAT_EMO[c] + ' ' : ''}${c}</button>`).join('')}</div>
     <div class="resline"><span class="count" id="count"></span>${act.map((a) => `<button class="achip" data-off="${a.k}" aria-label="${esc(a.t)} 끄기">${esc(a.t)} <span aria-hidden="true">×</span></button>`).join('')}<span class="sortnm">${SORT_NM[ui.sort]}</span></div>
   </div>
-  <div class="grid ${S.view === 'list' ? 'list' : ''}" id="grid"></div>`;
+  <div class="grid ${S.view === 'list' ? 'list' : ''}" id="grid"></div>
+  <div id="guests"></div>`;
   drawGrid();
   $('#q').addEventListener('input', (e) => { ui.q = e.target.value; drawGrid(); });
   $('#view').onclick = () => { S.view = S.view === 'grid' ? 'list' : 'grid'; db.setMeta('view', S.view); renderList(); };
   $('#fbtn').onclick = () => { ui.fopen = !ui.fopen; renderList(); };
-  $$('[data-off]').forEach((b) => (b.onclick = () => { ({ prio: () => (ui.prio = '전체'), buy: () => (ui.buy = 'all'), shop: () => (ui.shop = '전체') })[b.dataset.off](); renderList(); }));
+  $$('[data-off]').forEach((b) => (b.onclick = () => { ({ prio: () => (ui.prio = '전체'), buy: () => (ui.buy = 'all'), shop: () => (ui.shop = '전체'), out: () => (ui.out = false) })[b.dataset.off](); renderList(); }));
   $('#buyF').onchange = (e) => { ui.buy = e.target.value; renderList(); };
   $$('.chip[data-prio]').forEach((b) => (b.onclick = () => { ui.prio = b.dataset.prio; renderList(); }));
   // 요약의 «꼭 살 것 N개»를 누르면 그것만 (살 것만) 보기
   $$('[data-prio-go]').forEach((b) => (b.onclick = () => { ui.prio = b.dataset.prioGo; ui.buy = 'todo'; renderList(); $('#grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }));
+  if ($('[data-out-go]')) $('[data-out-go]').onclick = () => { ui.out = true; ui.prio = '전체'; ui.buy = 'todo'; renderList(); $('#grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   if ($('#shopF')) $('#shopF').onchange = (e) => { ui.shop = e.target.value; renderList(); };
   $('#sort').onchange = (e) => { ui.sort = e.target.value; renderList(); };
   $$('.chip[data-cat]').forEach((b) => (b.onclick = () => { ui.cat = b.dataset.cat; renderList(); }));
   bindListBar();
 }
 
-function drawGrid() {
-  const list = filtered();
-  $('#count').textContent = `${list.length}개`;
-  $('#grid').innerHTML = list.length ? list.map((p) => {
-    const e = estPrice(p), jp = isJPItem(p);
-    return `<button class="card ${isBought(p) || isSkipped(p) ? 'bought' : ''}" data-id="${esc(p.id)}" aria-label="${esc(p.이름_한글)} 자세히">
+function cardHTML(p) {
+  const e = estPrice(p), jp = isJPItem(p), w = whyOf(p), b = buyAt(p);
+  // 값을 안 적은 상품은 찾아본 값을 «찾아본 값»이라고 밝혀 보여 준다(합계엔 안 들어간다)
+  const g = guestDeal(p), found = !g && e == null && isOut(b) && b.값 != null;
+  return `<button class="card ${isBought(p) || isSkipped(p) ? 'bought' : ''}" data-id="${esc(p.id)}" aria-label="${esc(p.이름_한글)} 자세히">
       ${ph(p)}
       <div class="body">
         ${jp && p.이름_일본어 ? `<div class="jpname">${esc(p.이름_일본어)}</div>` : ''}
         <div class="krname">${esc(p.이름_한글)}</div>
-        ${e != null ? `<div class="price">${money(e, jp)} <small>${moneySub(e, jp)}</small></div>` : '<div class="price none">가격 미정</div>'}
+        ${g ? `<div class="price ${g.b.값 == null ? 'none' : ''}">${dealPrice(g.b)}</div>` : found ? `<div class="price">${dealPrice(b)} <small>찾아본 값</small></div>` : e != null ? `<div class="price">${money(e, jp)} <small>${moneySub(e, jp)}</small></div>` : '<div class="price none">가격 미정</div>'}
+        ${w?.왜 ? `<div class="why">${esc(w.왜)}</div>` : ''}
+        ${buyTag(p)}
         ${(p.확인필요 || []).length ? `<span class="need">확인 필요 ${p.확인필요.length}</span>` : ''}
       </div>
     </button>`;
-  }).join('') : `<div class="empty-msg"><img src="images/mascot-320.png" alt="" width="96" height="96"><p>${inCur().length ? '맞는 상품이 없어요. 검색어나 분류를 바꿔 보세요.' : `«${esc(curList().이름)}»에 아직 아무것도 없어요. ＋를 눌러 사고 싶은 걸 담아 보세요.`}</p></div>`;
+}
+function drawGrid() {
+  const list = filtered();
+  $('#count').textContent = `${list.length}개`;
+  $('#grid').innerHTML = list.length ? list.map(cardHTML).join('') : `<div class="empty-msg"><img src="images/mascot-320.png" alt="" width="96" height="96"><p>${inCur().length ? '맞는 상품이 없어요. 검색어나 분류를 바꿔 보세요.' : `«${esc(curList().이름)}»에 아직 아무것도 없어요. ＋를 눌러 사고 싶은 걸 담아 보세요.`}</p></div>`;
+  // 산 것·필요없어진 것만 보거나 한 상점만 볼 때는 다른 목록 상품을 섞지 않는다
+  const gs = ui.buy === 'done' || ui.buy === 'skip' || ui.shop !== '전체' ? [] : guests().filter(fits);
+  $('#guests').innerHTML = gs.length ? `${guestHead(gs.length)}<div class="grid ${S.view === 'list' ? 'list' : ''}">${gs.map(cardHTML).join('')}</div>` : '';
   $$('.card').forEach((c) => (c.onclick = () => openDetail(c.dataset.id)));
 }
 
@@ -388,7 +479,7 @@ function openDetail(id) {
   const pics = photosOf(p.id).filter((x) => x.data);
   const gain = jp && p.한국가격?.금액 && e ? p.한국가격.금액 - e * S.rate : null;
   const mixPics = (p.헷갈리는제품 || []);
-  const t = p.특징 || {};
+  const t = p.특징 || {}, w = whyOf(p), box = buyBox(p);
   const slides = pics.length
     ? pics.map((x, i) => `<button class="slide img" data-i="${i}" aria-label="사진 크게 보기"><img src="${img(x.data)}" alt="${esc(x.설명)}"><span class="lbl">${esc(x.설명 || '사진')}${pics.length > 1 ? ` · ${i + 1}/${pics.length}` : ''}</span><span class="zoomhint" aria-hidden="true">⤢</span></button>`).join('')
     : `<div class="slide" style="background-color:${catVar(p.대분류)}"><span class="slide-emo"><span>${CAT_EMO[p.대분류] || '🎀'}</span><span class="jp slide-brand">${esc(p.브랜드_일본어 || p.브랜드_한글)}</span></span><span class="lbl">사진 없음 · 수정에서 추가</span></div>`;
@@ -409,20 +500,23 @@ function openDetail(id) {
         ${p.용량_수량 ? `<div class="sub">${esc(p.용량_수량)}</div>` : ''}
         ${link ? `<a class="btn dark block" href="${esc(link)}" target="_blank" rel="noopener" style="margin-top:16px">🔗 사러 가기</a>` : ''}
       </div>`}
+      ${w?.왜 ? `<div class="sec why-box"><h3>왜 추천?</h3><p>${esc(w.왜)}</p></div>` : ''}
+      ${box}
       ${isBought(p) || isSkipped(p) ? '' : `<div class="sec when-pick"><h3>언제 살까</h3><div class="seg" role="group" aria-label="언제 살까">${PRIOS.map((x) => `<button class="seg-b ${PRIO_CLS[x]}" data-when="${x}" aria-pressed="${prioOf(p) === x}">${PRIO_EMO[x]} ${x}</button>`).join('')}</div></div>`}
-      ${jp ? `<div class="prices">
+      ${e == null && !p.한국가격?.금액 && !p.엔화_세금별도 && w?.값?.length ? '' : jp ? `<div class="prices">
         <div class="pbox"><div class="k">세금 포함</div><div class="v">${e != null ? yen(e) : '—'}</div></div>
         <div class="pbox"><div class="k">원화 (1엔 ${S.rate}원)</div><div class="v">${e != null ? won(e * S.rate) : '—'}</div></div>
         <div class="pbox"><div class="k">세금 별도 (${Math.round((p.세율 ?? 0.1) * 100)}%)</div><div class="v">${p.엔화_세금별도 ? yen(p.엔화_세금별도) : e != null ? yen(e / (1 + (p.세율 ?? 0.1))) : '—'}</div></div>
         <div class="pbox"><div class="k">한국 가격${p.한국가격?.어디 ? ' · ' + esc(p.한국가격.어디) : ''}</div><div class="v">${p.한국가격?.금액 ? won(p.한국가격.금액) : '—'}</div></div>
-        ${gain != null ? `<div class="pbox gain"><div class="k">일본에서 사면</div><div class="v">${gain >= 0 ? won(gain) + ' 이득' : won(-gain) + ' 더 비싸요'}</div></div>` : ''}
+        ${gain != null && !w?.견줌?.length ? `<div class="pbox gain"><div class="k">일본에서 사면</div><div class="v">${gain >= 0 ? won(gain) + ' 이득' : won(-gain) + ' 더 비싸요'}</div></div>` : ''}
       </div>` : `<div class="prices">
         <div class="pbox"><div class="k">가격</div><div class="v">${e != null ? krw(e) : '—'}</div></div>
         <div class="pbox"><div class="k">어디서</div><div class="v">${esc(p.한국가격?.어디 || '—')}</div></div>
       </div>`}
       ${(p.색상_호수 || []).filter((c) => c.번호 || c.이름).length ? `<div class="sec"><h3>색상·호수</h3><div class="tags">${p.색상_호수.filter((c) => c.번호 || c.이름).map((c) => `<span class="tag">${esc(c.번호)} ${esc(c.이름)}</span>`).join('')}</div></div>` : ''}
-      <div class="sec"><h3>특징</h3><p>${esc(t.한줄 || '—')}</p>
-        ${(t.장점 || []).length ? `<ul class="plain">${t.장점.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      <div class="sec"><h3>특징</h3>${t.한줄 || !w?.특징?.length ? `<p>${esc(t.한줄 || '—')}</p>` : ''}
+        ${[...(w?.특징 || []), ...(t.장점 || [])].length ? `<ul class="plain">${[...new Set([...(w?.특징 || []), ...(t.장점 || [])])].map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+        ${w?.아쉬운점 ? `<p class="warn-line">아쉬운 점: ${esc(w.아쉬운점)}</p>` : ''}
         ${t.주의점 ? `<p class="warn-line">주의: ${esc(t.주의점)}</p>` : ''}</div>
       ${jp ? `<div class="sec"><h3>어디서 살까</h3>${(p.판매처 || []).length ? `<div class="store-rows">${p.판매처.map((s) => `<div class="store-row"><b>${esc(s.이름)}</b>${s.지점 ? ` <span class="sub">${esc(s.지점)}</span>` : ''}<span class="sp">${s.가격 ? yen(s.가격) : ''}</span>${s.메모 ? `<div class="sub">${esc(s.메모)}</div>` : ''}</div>`).join('')}</div>` : '<div class="tags"><span class="tag">판매처 미정</span></div>'}
         ${p.매장내위치 ? `<p class="sub">매장 안 위치: ${esc(p.매장내위치)}</p>` : ''}</div>` : ''}
@@ -431,7 +525,6 @@ function openDetail(id) {
       ${mixPics.length ? `<div class="sec"><h3>헷갈리는 제품</h3>${mixPics.map((m) => { const mp = photosOf(p.id).find((x) => x.id === m.photoId); return `<div class="mix">${mp?.data ? `<img src="${img(mp.data)}" alt="">` : ''}<p>${esc(m.구분점)}</p></div>`; }).join('')}</div>` : ''}
       ${p.선물대상 ? `<div class="sec"><h3>선물</h3><p>${esc(p.선물대상)}</p></div>` : ''}
       ${p.메모 ? `<div class="sec"><h3>메모</h3><p>${esc(p.메모)}</p></div>` : ''}
-      ${S.cmp?.[p.id] ? `<div class="sec"><h3>면세가 비교</h3><p>${esc(S.cmp[p.id].요약 || '')}</p>${S.cmp[p.id].날짜 ? `<div class="sub">${esc(S.cmp[p.id].날짜)} 기준</div>` : ''}</div>` : ''}
       ${(p.확인필요 || []).length ? `<div class="sec"><h3>확인 필요</h3><div class="tags">${p.확인필요.map((x) => `<span class="tag warn">${esc(x)}</span>`).join('')}</div></div>` : ''}
       ${(p.추천이유_출처 || []).length ? `<div class="sec src"><h3>출처</h3>${p.추천이유_출처.map((s) => `${s.주소 ? `<a href="${esc(safeUrl(s.주소))}" target="_blank" rel="noopener">${esc(s.주소.replace(/^https?:\/\//, ''))}</a>` : ''}${s.메모 ? ` <span>${esc(s.메모)}</span>` : ''}`).join('<br>')}</div>` : ''}
       ${isBought(p) ? `<div class="sec"><h3>구매 기록</h3><p>${b.가격 ? money(b.가격, jp) : '가격 미입력'} × ${b.개수 || 1}개 · ${esc(b.산곳 || '')} · ${esc(b.날짜 || '')}</p></div>` : ''}
@@ -498,8 +591,8 @@ $('#show').onclick = () => $('#show').classList.remove('on');
 /* ---------- 구매 ---------- */
 function openBuy(p, store) {
   let n = p.목표개수 || 1;
-  const e = estPrice(p), jp = isJPItem(p);
-  const sel = store || p.판매처?.[0]?.이름;
+  const g = guestDeal(p), jp = isJPItem(p), e = g ? g.값 : estPrice(p);
+  const sel = g?.곳 || store || p.판매처?.[0]?.이름;
   openSheet(`<div class="grab"></div><button class="sheet-close" aria-label="닫기">×</button>
     <div class="form">
       <h2>샀어요 · ${esc(p.이름_한글)}</h2>
@@ -507,7 +600,7 @@ function openBuy(p, store) {
         <label class="field">산 가격(${jp ? '¥' : '₩'}, 1개)<input id="bp" inputmode="numeric" value="${e ? Math.round(e) : ''}" placeholder="${jp ? '예: 990' : '예: 29000'}"></label>
         <div class="field">개수<div class="stepper"><button type="button" id="m" aria-label="빼기">−</button><output id="n">${n}</output><button type="button" id="pl" aria-label="더하기">+</button></div></div>
       </div>
-      <label class="field">산 곳${jp ? `<select id="bs">${S.stores.map((s) => `<option ${sel === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>` : `<input id="bs" value="${esc(p.한국가격?.어디 || '')}" placeholder="쿠팡, 무신사, 오프라인 매장…">`}</label>
+      <label class="field">산 곳${jp ? `<select id="bs">${[...new Set([...(g ? [g.곳] : []), ...S.stores])].map((s) => `<option ${sel === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>` : `<input id="bs" value="${esc(g?.곳 || p.한국가격?.어디 || '')}" placeholder="쿠팡, 무신사, 오프라인 매장…">`}</label>
       <label class="field">날짜<input id="bd" type="date" value="${today()}"></label>
       <button class="btn primary block" id="ok">구매 완료로 표시</button>
       <p class="hint-line">가격을 몰라도 그냥 눌러도 돼요. 나중에 고칠 수 있어요.</p>
@@ -763,7 +856,7 @@ function renderStore() {
   const cnt = (s) => live.filter((p) => !isBought(p) && shopsOf(p).includes(s)).length;
   const list = live.filter((p) => shopsOf(p).includes(ui.store) || (withUnk && !shopsOf(p).length))
     .sort((a, b) => isBought(a) - isBought(b) || PRIOS.indexOf(prioOf(a)) - PRIOS.indexOf(prioOf(b)));
-  const left = list.filter((p) => !isBought(p)).length;
+  const left = list.filter((p) => !isBought(p)).length, gs = guests();
   $('#main').innerHTML = `<div class="store-head">${headImg()}<div><h2>${jp ? '매장 모드' : '상점별'}</h2><p>${jp ? '고른 매장에서 살 것만 크게! 누르면 바로 구매 완료' : '고른 상점에서 살 것만 모아 봐요. 누르면 바로 구매 완료'}</p></div></div>
     <div class="chips" role="group" aria-label="${jp ? '판매처' : '상점'}">${stores.map((s) => `<button class="chip" data-st="${esc(s)}" aria-pressed="${ui.store === s}">${esc(s)} <span class="chip-n">${cnt(s)}</span></button>`).join('')}</div>
     <div class="subtools"><label class="toggle"><input type="checkbox" id="unk" ${withUnk ? 'checked' : ''}> ${jp ? '판매처' : '상점'} 미정도 보기</label><span class="count">남은 것 ${left}개</span></div>
@@ -779,11 +872,17 @@ function renderStore() {
           <div class="act"><span>${sp?.가격 ? yen(sp.가격) : e != null ? money(e, jp) : '가격 미정'}</span>
           <button class="check" data-id="${esc(p.id)}">${isBought(p) ? '샀어요 ♡' : '샀어요'}</button></div>
         </div></div>`;
-    }).join('') : `<div class="empty-msg"><img src="images/mascot-320.png" alt="" width="96" height="96"><p>${stores.length ? '이 매장에서 살 것으로 정한 상품이 없어요.' : '아직 «어디서»를 적은 상품이 없어요. 상품 고치기에서 어디서 살지 적으면 상점별로 모여요.'}</p></div>`}</div>`;
+    }).join('') : `<div class="empty-msg"><img src="images/mascot-320.png" alt="" width="96" height="96"><p>${stores.length ? '이 매장에서 살 것으로 정한 상품이 없어요.' : '아직 «어디서»를 적은 상품이 없어요. 상품 고치기에서 어디서 살지 적으면 상점별로 모여요.'}</p></div>`}</div>
+    ${gs.length ? `${guestHead(gs.length)}<div class="big-list">${gs.map((p) => `<div class="bigcard">
+        <button class="ph-btn" data-open="${esc(p.id)}" aria-label="${esc(p.이름_한글)} 자세히">${ph(p)}</button>
+        <div class="info"><div class="brand-line">${esc(p.브랜드_한글 || p.브랜드_일본어)}</div><div class="krname-big">${esc(p.이름_한글)}</div>${buyTag(p)}
+          <div class="act"><span>${dealPrice(buyAt(p))}</span><button class="check" data-guest="${esc(p.id)}">샀어요</button></div></div></div>`).join('')}</div>` : ''}`;
+  // 불려 온 상품은 값·산 곳을 보고 적게 입력 창을 연다
+  $$('[data-guest]').forEach((b) => (b.onclick = () => openBuy(products.find((x) => x.id === b.dataset.guest))));
   $$('[data-st]').forEach((b) => (b.onclick = () => { ui.store = b.dataset.st; renderStore(); }));
   $('#unk').onchange = (e) => { ui.withUnknown[cur] = e.target.checked; renderStore(); };
   $$('[data-open]').forEach((b) => (b.onclick = () => openDetail(b.dataset.open)));
-  $$('.check').forEach((b) => (b.onclick = () => {
+  $$('.check[data-id]').forEach((b) => (b.onclick = () => {
     const p = products.find((x) => x.id === b.dataset.id);
     if (isBought(p)) return unbuy(p);
     const sp = (p.판매처 || []).find((s) => s.이름 === ui.store);

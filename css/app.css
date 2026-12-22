@@ -85,6 +85,7 @@ header.top{position:sticky;top:0;z-index:20;background:rgba(255,246,238,.9);back
 .must-line{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-2)}
 .mchip{border:0;border-radius:999px;padding:var(--space-1) var(--space-2);font:inherit;font-size:13px;font-weight:700;cursor:pointer}
 .mchip.must{background:var(--pink-soft);color:var(--pink-deep)}.mchip.later{background:#EDE4FC;color:#5B3E99}
+.mchip.out{background:var(--mint-soft);color:#1F6650}
 .mchip b{font-weight:900}
 .seg{display:grid;grid-template-columns:repeat(2,1fr);gap:var(--space-2)}
 .seg-b{min-height:44px;border-radius:16px;border:2px solid var(--line);background:var(--card);color:var(--sub);font:inherit;font-size:14px;font-weight:700;cursor:pointer;box-shadow:var(--pop)}
@@ -101,6 +102,28 @@ header.top{position:sticky;top:0;z-index:20;background:rgba(255,246,238,.9);back
 .card .price{font-weight:900;font-size:16px;margin-top:2px;color:var(--pink-deep)}
 .card .price small{font-weight:700;color:var(--sub);font-size:12px}
 .card .price.none{color:var(--faint);font-weight:700;font-size:13px}
+/* 왜 추천하는지 · 어디서 사는 게 이득인지 */
+.card .body{align-content:start}
+.card .why{font-size:13px;line-height:1.45;color:var(--sub);margin-top:var(--space-1);display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden;word-break:keep-all;overflow-wrap:anywhere}
+.buytag{display:inline-block;justify-self:start;align-self:flex-start;font-size:12px;font-weight:800;border-radius:999px;padding:2px var(--space-2);margin-top:var(--space-1)}
+.buytag.out{background:var(--mint-soft);color:#1F6650}
+.buytag.home{background:var(--butter-soft);color:#6E5400}
+.why-box p{font-size:17px;line-height:1.6;font-weight:700;word-break:keep-all;overflow-wrap:anywhere}
+.buybox{background:var(--card);border:2px solid var(--line);border-radius:20px;padding:var(--space-3);display:grid;gap:var(--space-2)}
+.buybox.out{background:var(--mint-soft);border-color:#BFE8D7}
+.bb-head{font-size:17px;font-weight:900;word-break:keep-all}
+.buybox.out .bb-head{color:#1F6650}
+.bb-rows{list-style:none;margin:0;padding:0;display:grid;gap:var(--space-1)}
+.bb-rows li{display:flex;justify-content:space-between;align-items:center;gap:var(--space-2);background:var(--paper);border-radius:12px;padding:var(--space-2)}
+.bb-rows li.best{background:#fff;box-shadow:inset 0 0 0 2px var(--mint)}
+.bb-nm{min-width:0;font-size:14px;overflow-wrap:anywhere}
+.bb-nm a{color:var(--ink);display:inline-block;padding:var(--space-1) 0}
+.bb-v{flex:none;font-weight:900;text-align:right}
+.bb-rows small{font-size:12px;font-weight:700;color:var(--sub)}
+.bb-cmp{font-size:14px}
+.guest-head{margin-top:var(--space-5)}
+.guest-head h2{margin:0;font-size:18px;font-weight:900}
+.guest-head p{margin:var(--space-1) 0 0;font-size:13px;color:var(--sub)}
 .card.bought .ph{background-color:#F1E9E5}
 .card.bought .ph > :not(.done-stamp){filter:saturate(.2);opacity:.45}
 .card.bought .body{opacity:.55}
