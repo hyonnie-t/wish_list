@@ -1,6 +1,6 @@
 import { db, askPersist } from './db.js';
 import { shrink, sizeKB } from './photo.js';
-import { sync, getConfig, testConnection, pushSettings } from './sync.js';
+import { sync, getConfig, testConnection, pushSettings, sameVal, changedKeys } from './sync.js';
 
 const DEFAULT_RATE = 9.20; // 최근 1년 평균(Wise 중간 환율, 2026-10-27 확인)
 const CATS = ['뷰티', '헤어·바디', '드럭스토어 건강', '생활용품', '먹거리', '패션·잡화', '디지털', '책·문구', '취미', '기타'];
@@ -249,8 +249,22 @@ const bindListBar = () => $$('[data-list]').forEach((b) => (b.onclick = () => se
 const photosOf = (id) => photos.get(id) || [];
 const cover = (p) => photosOf(p.id).find((x) => img(x.data) && x.설명 !== '헷갈리는 제품');
 
-async function saveProduct(p) {
-  p.updatedAt = Date.now(); p._dirty = true;
+// 창을 연 사이 동기화로 상품이 바뀌었을 수 있어 저장 직전에 저장소에서 다시 집는다(화면의 products는 동기화가 끝나야 새로 읽혀 옛것일 수 있음)
+const latest = async (p) => (await db.get('products', p.id)) || p;
+async function saveProduct(p, { revive } = {}) {
+  // 고치기 전 내용을 남겨 둔다(sync.js mergeProduct가 바꾼 칸을 가려냄). 이미 안 보낸 수정이 있으면 그 기준을 이어 씀
+  const was = await db.get('products', p.id);
+  if (was && was.deleted && !revive) { // 창을 연 사이 여행 수첩·다른 기기에서 지움: 저장으로 되살리지 않는다
+    await loadAll(); closeSheet(true); render(); toast('다른 곳에서 지운 상품이라 저장하지 않았어요');
+    throw new Error('지워진 상품');
+  }
+  // 기준이 없는 안 보낸 상품(옛 판·백업 가져오기)은 무엇을 고쳤는지 몰라 예전처럼 줄째 보낸다
+  if (was && (!was._dirty || was._base)) {
+    const { _dirty, _base, _touched, ...plain } = was;
+    p._base = _dirty ? _base : plain;
+    p._touched = [...new Set([...((_dirty && _touched) || []), ...changedKeys(p, was)])];
+  } else { delete p._base; delete p._touched; }
+  p.updatedAt = Math.max(Date.now(), ((was && was.updatedAt) || 0) + 1); p._dirty = true; // 이 기기 시계가 늦어도 시트가 버리지 않게
   await db.put('products', p);
   const i = products.findIndex((x) => x.id === p.id);
   if (p.deleted) { if (i >= 0) products.splice(i, 1); }
@@ -544,7 +558,7 @@ function openDetail(id) {
   // 상세에서 바로 «언제 살까» 바꾸기: 창은 그대로 두고 눌린 버튼만 바꾼다
   $$('[data-when]').forEach((b) => (b.onclick = async () => {
     // 창을 연 사이 동기화로 상품이 새로 바뀌었을 수 있어 지금 것을 다시 집는다
-    const cur = products.find((x) => x.id === p.id) || p;
+    const cur = await latest(p);
     if (prioOf(cur) === b.dataset.when) return;
     cur.우선순위 = b.dataset.when; await saveProduct(cur);
     $$('[data-when]').forEach((x) => x.setAttribute('aria-pressed', x === b));
@@ -557,10 +571,11 @@ function openDetail(id) {
 }
 
 async function setSkip(p, v) {
+  p = await latest(p);
   const prev = p.필요없음 || '';
   p.필요없음 = v; await saveProduct(p);
   closeSheet(true); render();
-  toast(v ? `${p.이름_한글.slice(0, 14)} 필요없어짐` : '다시 살 것으로 돌렸어요', async () => { p.필요없음 = prev; await saveProduct(p); render(); });
+  toast(v ? `${p.이름_한글.slice(0, 14)} 필요없어짐` : '다시 살 것으로 돌렸어요', async () => { p = await latest(p); p.필요없음 = prev; await saveProduct(p); render(); });
 }
 
 function openZoom(pics, i) {
@@ -614,19 +629,21 @@ function openBuy(p, store) {
 }
 
 async function markBought(p, rec) {
+  p = await latest(p);
   const prev = p.구입;
   const prevSkip = p.필요없음 || '';
   p.구입 = rec; p.필요없음 = ''; await saveProduct(p); render();
-  toast(`${p.이름_한글.slice(0, 14)} 구매 완료`, async () => { p.구입 = prev || { 완료: false }; p.필요없음 = prevSkip; await saveProduct(p); render(); });
+  toast(`${p.이름_한글.slice(0, 14)} 구매 완료`, async () => { p = await latest(p); p.구입 = prev || { 완료: false }; p.필요없음 = prevSkip; await saveProduct(p); render(); });
 }
 
 async function unbuy(p, fromDetail) {
+  p = await latest(p);
   const prev = p.구입;
   p.구입 = { 완료: false, 가격: null, 개수: null, 산곳: '', 날짜: '' };
   await saveProduct(p);
   if (fromDetail) closeSheet(true);
   render();
-  toast('구매 취소했어요', async () => { p.구입 = prev; await saveProduct(p); render(); });
+  toast('구매 취소했어요', async () => { p = await latest(p); p.구입 = prev; await saveProduct(p); render(); });
 }
 
 let toastT;
@@ -648,7 +665,7 @@ function blank() {
 
 function openEdit(id) {
   const orig = id ? products.find((x) => x.id === id) : null;
-  const p = structuredClone(orig || blank());
+  const p = structuredClone(orig || blank()), opened = structuredClone(p);
   p.특징 ??= { 한줄: '', 장점: [], 주의점: '' }; p.한국가격 ??= { 금액: null, 어디: '' }; p.면세 ??= { 가능: null, 메모: '' };
   p.목록 = listOf(p);
   const listJP = (id) => isJP(listById(id));
@@ -830,6 +847,9 @@ function openEdit(id) {
       const x = pics[i], old = photosOf(p.id).find((o) => o.id === x.id);
       if (!old || old.순서 !== i || old.설명 !== x.설명) await savePhoto({ ...old, ...x, 순서: i, uploaded: old?.uploaded });
     }
+    // 이 창에서 안 바꾼 칸은 지금 것을 쓴다(창을 연 사이 여행 수첩·다른 기기에서 고친 것 지키기)
+    const now = orig && await db.get('products', p.id);
+    if (now) for (const k of Object.keys(now)) if (sameVal(p[k], opened[k])) p[k] = now[k];
     await saveProduct(p);
     await loadAll();
     closeSheet(true);
@@ -839,10 +859,10 @@ function openEdit(id) {
   };
   if (orig) $('#del').onclick = async () => {
     if (!confirm(`«${p.이름_한글}»을(를) 지울까요?`)) return;
-    const keep = { ...orig };
-    await saveProduct({ ...orig, deleted: true });
+    const keep = await latest(orig);
+    await saveProduct({ ...keep, deleted: true });
     closeSheet(true); render();
-    toast('삭제했어요', async () => { await saveProduct({ ...keep, deleted: false }); await loadAll(); render(); });
+    toast('삭제했어요', async () => { await saveProduct({ ...(await latest(keep)), deleted: false }, { revive: true }); await loadAll(); render(); });
   };
 }
 
@@ -1009,7 +1029,7 @@ async function setRate(val) {
 
 async function exportJSON() {
   const all = { app: 'japan_shopping', version: 2, exportedAt: new Date().toISOString(), 설정: { rate: S.rate, 목록들: S.lists, 판매처목록: S.stores },
-    상품: (await db.all('products')).map(({ _dirty, ...r }) => r), 사진: (await db.all('photos')).filter((x) => !x.deleted).map(({ _dirty, uploaded, ...r }) => r) };
+    상품: (await db.all('products')).map(({ _dirty, _base, _touched, ...r }) => r), 사진: (await db.all('photos')).filter((x) => !x.deleted).map(({ _dirty, uploaded, ...r }) => r) };
   const blob = new Blob([JSON.stringify(all)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `큰손위시-백업-${today()}.json`;
@@ -1082,6 +1102,12 @@ function updateNet() {
 }
 window.addEventListener('online', () => { updateNet(); autoSync(1000); });
 window.addEventListener('offline', updateNet);
+// 켜 둔 앱으로 돌아오면 다시 맞춘다: 여행 수첩에서 고친 것을 옛 내용으로 덮지 않게 (2026-12-25)
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 5000) autoSync(300);
+});
 
 /* ---------- 시작 ---------- */
 $$('.tab').forEach((t) => (t.onclick = () => { S.tab = t.dataset.tab; db.setMeta('tab', S.tab); window.scrollTo(0, 0); render(); }));
