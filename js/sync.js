@@ -30,14 +30,45 @@ export async function testConnection(url, key) {
   return call(url, { action: 'hello', key });
 }
 
-const strip = ({ _dirty, data, uploaded, ...rest }) => rest;
+const strip = ({ _dirty, _base, _touched, data, uploaded, ...rest }) => rest;
+
+// 두 값이 뜻이 같은지: 칸 순서와 빈칸 모양(없음·null·''·false·[]·{})이 앱과 시트에서 달라 그대로 견주면 틀린다.
+// 면세 «가능»만은 false(안 됨)와 null(모름)이 다른 뜻이다
+const norm = (v) => {
+  if (Array.isArray(v)) { const a = v.map(norm).filter((x) => x !== undefined); return a.length ? a : undefined; }
+  if (v && typeof v === 'object') { const e = Object.keys(v).sort().map((k) => [k, k === '가능' && v[k] === false ? '불가' : norm(v[k])]).filter((x) => x[1] !== undefined); return e.length ? e : undefined; }
+  return v === null || v === '' || v === false ? undefined : v;
+};
+export const sameVal = (a, b) => JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+// 두 상품에서 값이 다른 칸 이름들
+export const changedKeys = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
+  .filter((k) => k !== 'id' && k !== 'updatedAt' && k[0] !== '_' && !sameVal(a[k], b[k]));
+
+// 아직 안 보낸 내 상품(lp)과 그새 시트에서 바뀐 줄(rp)을 칸별로 합친다. _base = 고치기 전 내용, _touched = 내가 손댄 칸.
+// 값으로 견주지 않고 손댄 칸을 적어 두는 까닭: 응답이 끊긴 뒤 되돌리면 값은 처음과 같지만 시트에는 되돌리기 전 값이 있다
+// 내가 손댄 칸은 내 것, 나머지는 시트 것. 같은 칸을 둘 다 바꿨으면 나중에 고친 쪽
+const plainOf = (p) => strip(p);
+export function mergeProduct(lp, rp) {
+  const b = lp._base, touched = lp._touched || [];
+  if (!b || !((rp.updatedAt || 0) > (b.updatedAt || 0))) return null;
+  const out = { ...lp }, theirs = (rp.updatedAt || 0) > (lp.updatedAt || 0);
+  for (const k of Object.keys(rp)) {
+    if (k === 'updatedAt' || k === 'id') continue;
+    const mine = touched.includes(k), their = b[k] !== undefined && !sameVal(rp[k], b[k]); // 기준에 없던 칸은 시트가 기본값을 채운 것일 수 있어 내 것을 지킨다
+    if (!mine || (their && theirs)) out[k] = rp[k];
+  }
+  out.updatedAt = Math.max(lp.updatedAt || 0, (rp.updatedAt || 0) + 1);
+  out._base = plainOf(rp); out._dirty = true;
+  return out;
+}
 
 // 보낸 뒤에도 사용자가 그새 또 고쳤으면(updatedAt이 바뀌었으면) _dirty를 그대로 둔다
 async function markClean(store, sent, extra = {}) {
   for (const s of sent) {
     const now = await db.get(store, s.id);
     if (!now) continue;
-    if ((now.updatedAt || 0) === (s.updatedAt || 0)) await db.put(store, { ...now, ...extra, _dirty: false });
+    if ((now.updatedAt || 0) === (s.updatedAt || 0)) await db.put(store, { ...now, ...extra, _base: undefined, _touched: undefined, _dirty: false });
+    else if (store === 'products') await db.put(store, { ...now, _base: strip(s), _touched: changedKeys(now, s) }); // 보내는 사이 또 고침: 방금 보낸 것이 새 기준
     else if (Object.keys(extra).length) await db.put(store, { ...now, ...extra });
   }
 }
@@ -59,6 +90,16 @@ export async function sync(onStep = () => {}) {
 
   // 2) 바뀐 상품·사진 정보 보내기
   onStep('바뀐 내용 보내는 중');
+  // 보내기 전에 그새 시트에서 바뀐 줄(여행 수첩·다른 기기)을 받아 칸별로 합친다. 시트는 줄째 덮으므로 그냥 보내면 한쪽 수정이 사라진다
+  let merged = 0;
+  if ((await db.all('products')).some((p) => p._dirty && p._base)) {
+    const pre = await call(url, { action: 'pull', key, since: Math.max(0, last - 60000) });
+    for (const rp of pre.products) {
+      const lp = await db.get('products', rp.id);
+      const m = lp && lp._dirty ? mergeProduct(lp, rp) : null;
+      if (m) { await db.put('products', m); merged++; }
+    }
+  }
   const dirtyP = (await db.all('products')).filter((p) => p._dirty);
   const dirtyPh = (await db.all('photos')).filter((p) => p._dirty && (p.uploaded || p.deleted || !p.data));
   if (dirtyP.length || dirtyPh.length) {
@@ -70,10 +111,14 @@ export async function sync(onStep = () => {}) {
   // 3) 시트·다른 기기에서 바뀐 것 받기
   onStep('새 내용 받는 중');
   const res = await call(url, { action: 'pull', key, since: Math.max(0, last - 60000) });
-  let changed = 0;
+  let changed = merged;
   for (const rp of res.products) {
     const lp = await db.get('products', rp.id);
     if (!lp || (!lp._dirty && (rp.updatedAt || 0) > (lp.updatedAt || 0))) { await db.put('products', { ...rp, _dirty: false }); changed++; }
+    else if (lp._dirty) { // 동기화 도중 고친 상품: 지금 합쳐 두지 않으면 다음 받기 범위(last)에서 빠져 시트 수정을 덮는다
+      const m = mergeProduct(lp, rp);
+      if (m) { await db.put('products', m); changed++; }
+    }
   }
   const needData = [];
   for (const rph of res.photos) {
